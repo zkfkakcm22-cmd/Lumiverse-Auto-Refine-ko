@@ -815,6 +815,10 @@ const draftErrors = await inTab(browser, {
   ok("플로팅 버튼이 현재 채팅방의 초안을 전달", request?.chatId === "c1" && request?.text === "original draft", JSON.stringify(request));
   await page.evaluate(id => window.__fromBackend({ type: "try_result", requestId: id, ok: true, after: "refined draft" }), request.requestId);
   ok("리파인 결과가 현재 초안에 반영됨", await page.evaluate(() => window.__box.value === "refined draft"));
+  // Close the normal before/after result sheet as a user would before entering
+  // another draft or opening settings; its shade intentionally blocks clicks.
+  await page.locator("[data-arf-pop] .arf-x").click();
+  await page.locator("[data-arf-shade]").waitFor({ state: "hidden" });
   await page.evaluate(() => { window.__box.value = "next draft"; });
   await tap(); request = await latest();
   await page.evaluate(id => {
