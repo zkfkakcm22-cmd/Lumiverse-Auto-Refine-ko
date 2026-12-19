@@ -6,6 +6,14 @@ Versions follow [Semantic Versioning](https://semver.org). A new major version m
 
 ---
 
+## 1.73.0
+
+_2026-12-19_
+
+- Korean fork: input draft context and configurable floating button action.
+- Draft previews use the same request builder as actual draft refinement.
+- Keep pending drafts isolated from changed chats or edited inputs.
+
 ## 1.72.1
 
 _2026-12-10_

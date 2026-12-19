@@ -80,3 +80,7 @@ Cast Sheet(등장인물 정보), Player Sheet(사용자 페르소나), World Fac
 공식 [Spindle 시작 가이드](https://docs.lumiverse.chat/getting-started/quick-start/), [매니페스트 규격](https://docs.lumiverse.chat/getting-started/manifest/), [설치 수명 주기](https://docs.lumiverse.chat/lifecycle/)를 참고했습니다. ZIP에는 `spindle.json`, `src/`, `dist/`, 테스트, 개발 도구와 원본 라이선스가 포함됩니다.
 
 원본 GPL-3.0-only, 제작자 starlitcode. [LICENSE](LICENSE) 원문을 포함합니다. 수정본은 비공식이며 제작자의 직접 관리 또는 승인을 의미하지 않습니다. 한국어 번역 표시 코드 또한 GPL-3.0-only로 배포합니다.
+
+## 1.73.0 개발 테스트
+
+한국어 포크의 독립 기능 업데이트입니다 (기반 업스트림: 1.72.1). 플로팅 버튼의 기본 동작을 입력창 초안으로 변경할 수 있고, 초안 컨텍스트의 자동 수집·미리보기를 지원합니다. 상세 설정은 [GUIDE-SETTINGS-ko.md](GUIDE-SETTINGS-ko.md)의 1.73.0 절을 참조하세요. 기존 설정은 유지됩니다. 비공개 저장소에서는 설치 환경의 인증된 접근이 필요할 수 있습니다.
