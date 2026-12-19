@@ -29,7 +29,7 @@ declare function clearTimeout(handle: any): void;
 // with while this side comes back on the new build. A problem report naming
 // only the panel's version would be speaking for a file it cannot see, so the
 // panel asks for this one and prints both.
-const VERSION = '1.72.1';
+const VERSION = '1.73.0';
 
 // ---- what the reader set ----
 // Mirrors the panel. Everything here arrives over the bridge; nothing is read
@@ -75,6 +75,10 @@ let blocks: Block[] = [];
 // How much of the chat to show the model as context, in messages. The refine
 // sees the message it is rewriting either way; this is what came before it.
 let contextMessages = 4;
+// Draft-only context preferences; never modify the saved-message limits.
+let draftOptions = { persona: true, history: true, card: false, lore: false, memory: false,
+  messages: 8, historyTokens: 4500, loreTokens: 2500 };
+const draftRuns = new Map<string, { cancelled: boolean }>();
 // Whether each line of the chat history carries who said it. Off for a chat whose
 // messages already begin with a name, where the label says it a second time.
 let nameSpeakers = true;
@@ -804,6 +808,9 @@ interface Scene {
   name: string;
   chatId?: string;
   characterId?: string;
+  // Present only for the input-box path. The values are masked before the host
+  // macro pass so disabled sources cannot leak through these known macros.
+  draft?: { values: Record<string, string>; status: Record<string, string> };
   // Only set when something was actually shielded, so a message with no markup
   // in it does not carry an instruction about tokens that are not there.
   shieldNote?: string;
@@ -2044,11 +2051,11 @@ function splitThinking(text: string): { head: string; body: string; tail: string
 // Ours, turned into something the host's resolver will not touch and nothing in
 // a chat message could collide with. Case is ignored and inner spaces are
 // allowed, because {{ Message }} is what somebody types.
-function maskOurs(text: string): { text: string } {
+function maskOurs(text: string, draft?: Record<string, string>): { text: string } {
   return {
     text: String(text).replace(/\{\{\s*([a-z_]+)\s*\}\}/gi, (whole, name) => {
       const id = String(name).toLowerCase();
-      return OURS.indexOf(id) >= 0 ? '\u0000ARF:' + id + '\u0000' : whole;
+      return OURS.indexOf(id) >= 0 || (draft && Object.prototype.hasOwnProperty.call(draft, id)) ? '\u0000ARF:' + id + '\u0000' : whole;
     }),
   };
 }
@@ -2068,10 +2075,12 @@ function fillOurs(
     thinking?: string;
     instruction?: string;
     edits?: string;
+    draft?: Record<string, string>;
   },
 ): string {
   return String(text).replace(/\u0000ARF:([a-z_]+)\u0000/g, (whole, name) => {
     const id = String(name).toLowerCase();
+    if (p.draft && Object.prototype.hasOwnProperty.call(p.draft, id)) return p.draft[id];
     if (OURS.indexOf(id) < 0) return whole;
     if (id === 'message') return p.message;
     if (id === 'history') return p.history;
@@ -2858,6 +2867,7 @@ async function buildPrompt(
 ): Promise<any[]> {
   const piece = {
     message: text,
+    draft: scene.draft?.values,
     history: scene.context,
     lore: scene.lore,
     memory: scene.memory,
@@ -2891,7 +2901,7 @@ async function buildPrompt(
     // text to the macro resolver, and a message that happens to contain
     // {{persona}} would expand into somebody's prompt. Masked, then
     // resolved, then filled: the reply goes in last and is never scanned.
-    const masked = maskOurs(String(b.text || ''));
+    const masked = maskOurs(String(b.text || ''), piece.draft);
     const resolved = await fillHost(masked.text, scene, userId);
     const body = fillOurs(resolved, piece).trim();
     // Empty, or nothing but the tags somebody wrapped a macro in.
@@ -2904,6 +2914,31 @@ async function buildPrompt(
   // filled is not sent, so it stands in for nothing.
   const forEdits = built.some((x) => EDITS_MACRO_RE.test(String(x.b.text || '')));
   const out: any[] = [];
+  if (scene.draft) {
+    const used = new Set<string>();
+    for (const { b } of built) {
+      if (forEdits && !EDITS_MACRO_RE.test(String(b.text || '')) && OUT_ASK.test(String(b.text || ''))) continue;
+      for (const m of String(b.text || '').matchAll(/\{\{\s*([a-z_]+)\s*\}\}/gi)) {
+        const key = m[1].toLowerCase();
+        const alias: Record<string, string> = { chargroupfocused: 'char', chargroupfocuseddescription: 'description', chargroupfocusedpersonality: 'personality' };
+        used.add(alias[key] || key);
+      }
+    }
+    const labels: Record<string, string> = {
+      user: 'PC 이름', persona: 'PC 설정', char: '캐릭터 이름', description: '캐릭터 설명',
+      personality: '캐릭터 성격', scenario: '시나리오', history: '최근 실제 대화',
+      lore: '활성 월드북', memories: '장기기억'
+    };
+    const extra = { ...scene.draft.values, history: scene.context, lore: scene.lore, memories: scene.memory };
+    const missing = Object.entries(extra)
+      .filter(([key, value]) => value && !used.has(key) && labels[key])
+      .map(([key, value]) => labels[key] + ':\n' + value);
+    if (missing.length) {
+      const body = '<draft_context>\n' + missing.join('\n\n') + '\n</draft_context>';
+      out.push({ role: 'system', content: body });
+      if (parts) parts.push({ name: '초안 자동 컨텍스트', text: body });
+    }
+  }
   for (const { b, body } of built) {
     if (forEdits && !EDITS_MACRO_RE.test(String(b.text || '')) && OUT_ASK.test(String(b.text || ''))) continue;
     if (parts) parts.push({ name: String(b.name || 'a block with no name'), text: body });
@@ -5042,8 +5077,8 @@ async function gatherCard(
   // The card id on the reply, read before the name. Empty for your own
   // messages and for a reply that has none.
   speakerId?: string,
-): Promise<{ text: string; name: string; id: string }> {
-  const empty = { text: '', name: '', id: '' };
+): Promise<{ text: string; name: string; id: string; fields: Record<string, string> }> {
+  const empty = { text: '', name: '', id: '', fields: {} as Record<string, string> };
   try {
     if (!spindle.chats || typeof spindle.chats.get !== 'function') return empty;
     const chat = await spindle.chats.get(chatId, userId);
@@ -5091,14 +5126,15 @@ async function gatherCard(
       }
     }
     const lines: string[] = [];
+    const fields: Record<string, string> = {};
     for (const pair of CARD_FIELDS) {
       const v = clip(card[pair[0]], CARD_MAX);
-      if (v) lines.push(pair[1] + ': ' + v);
+      if (v) { fields[pair[0]] = v; lines.push(pair[1] + ': ' + v); }
     }
     // The name the reply shows, when it is one of this card's, so the prompt
     // calls the speaker what the chat calls them.
     const shown = want && cardNames(card).indexOf(want) >= 0 ? String(speaker).trim() : String(card.name || '').trim();
-    return { text: lines.join('\n\n'), name: shown, id: id };
+    return { text: lines.join('\n\n'), name: shown, id: id, fields: fields };
   } catch (_) {
     // No permission, no such chat, or the host said no. The refine goes ahead
     // without a card rather than failing over one.
@@ -5186,8 +5222,10 @@ async function gatherHistory(
   charName: string,
   userId?: string,
   youName?: string,
+  limit = contextMessages,
+  budget = maxHistoryTokens,
 ): Promise<string> {
-  const want = Math.max(0, Math.min(40, Number(contextMessages) || 0));
+  const want = Math.max(0, Math.min(40, Number(limit) || 0));
   if (!want || at <= 0) return '';
   const them = charName || 'Character';
   // Their own character by name, the same as the other one. Falls back to a
@@ -5212,7 +5250,7 @@ async function gatherHistory(
     const label = m.role === 'user' ? you : speakerOf(m) || them;
     out.push(nameSpeakers ? label + ': ' + body : body);
   }
-  const kept = await fitToBudget(out, maxHistoryTokens, userId);
+  const kept = await fitToBudget(out, budget, userId);
   return kept.reverse().join('\n\n');
 }
 
@@ -5575,6 +5613,66 @@ function gatherWorn(msgs: any[], upTo: number, name?: string, canon?: string): s
 // How many pieces to fetch is not passed. The count is the reader's own chat
 // memory setting, and overriding it here would mean their chat and their refine
 // were working from different amounts of the same thing.
+// One scene snapshot per draft and per preview, always tied to the requesting
+// browser's explicit chat. No automatic lookup of the last server-side chat.
+async function gatherDraftScene(chatId: string, userId?: string): Promise<Scene> {
+  const opt = { ...draftOptions };
+  let chat: any;
+  try {
+    if (!spindle.chats || typeof spindle.chats.get !== 'function') throw new Error('no chats API');
+    chat = await spindle.chats.get(chatId, userId);
+  } catch (_) {
+    throw new Error('현재 채팅방을 확인할 수 없어 초안 리파인을 중단했습니다.');
+  }
+  if (!chat || String(chat.id) !== chatId) throw new Error('현재 채팅방을 확인할 수 없습니다.');
+  const result: Scene = {
+    ...NO_SCENE, chatId, characterId: String(chat.character_id || ''),
+    draft: { values: { user: '', persona: '', char: '', description: '', personality: '', scenario: '',
+      chargroupfocused: '', chargroupfocuseddescription: '', chargroupfocusedpersonality: '', char_if_not_group: '', mes_example: '', example_dialogue: '', first_mes: '' }, status: {} },
+  };
+  const { values, status } = result.draft!;
+  // The card name is also used to label history. Its details only go out when
+  // enabled. The host's character macro is scoped to this exact chat.
+  const card = (opt.card || opt.history && nameSpeakers)
+    ? await gatherCard(chatId, userId) : null;
+  if (card?.id) result.characterId = card.id;
+  result.name = card?.name || '';
+  if (opt.card && card) {
+    values.char = card.name;
+    for (const key of ['description', 'personality', 'scenario']) values[key] = card.fields[key] || '';
+    values.chargroupfocused = values.char;
+    values.chargroupfocuseddescription = values.description;
+    values.chargroupfocusedpersonality = values.personality;
+  }
+  status.card = opt.card ? (values.char || values.description || values.personality || values.scenario ? '수집됨' : '정보 없음 또는 조회 실패') : '비활성화';
+  if (opt.persona) {
+    values.user = await gatherPersonaName(chatId, result.characterId || '', userId);
+    try {
+      if (spindle.macros && typeof spindle.macros.resolve === 'function') {
+        const out = await spindle.macros.resolve('{{persona}}', { chatId, characterId: result.characterId, userId });
+        const text = typeof out === 'string' ? out : out?.content ?? out?.text ?? '';
+        if (typeof text === 'string' && text.trim() !== '{{persona}}') values.persona = text.trim();
+      }
+    } catch (_) {}
+  }
+  status.persona = opt.persona ? (values.persona ? '수집됨' : values.user ? '이름만 수집됨' : '정보 없음 또는 조회 실패') : '비활성화';
+  if (opt.history && opt.messages > 0 && opt.historyTokens > 0) {
+    try {
+      if (spindle.chat && typeof spindle.chat.getMessages === 'function') {
+        const msgs = await spindle.chat.getMessages(chatId);
+        if (Array.isArray(msgs)) result.context = await gatherHistory(msgs, msgs.length, result.name, userId,
+          values.user, opt.messages, opt.historyTokens);
+      }
+    } catch (_) {}
+  }
+  status.history = opt.history ? (result.context ? '수집됨' : '정보 없음·한도 초과 또는 조회 실패') : '비활성화';
+  if (opt.lore && opt.loreTokens > 0) result.lore = await gatherLore(chatId, userId, opt.loreTokens);
+  status.lore = opt.lore ? (result.lore ? '수집됨' : '정보 없음·한도 초과 또는 조회 실패') : '비활성화';
+  if (opt.memory) result.memory = await gatherMemory(chatId, userId);
+  status.memory = opt.memory ? (result.memory ? '수집됨' : '정보 없음 또는 조회 실패') : '비활성화';
+  return result;
+}
+
 async function gatherMemory(chatId: string, userId?: string): Promise<string> {
   try {
     const chats = spindle.chats;
@@ -5591,7 +5689,7 @@ async function gatherMemory(chatId: string, userId?: string): Promise<string> {
   }
 }
 
-async function gatherLore(chatId: string, userId?: string): Promise<string> {
+async function gatherLore(chatId: string, userId?: string, budget = maxLoreTokens): Promise<string> {
   try {
     const books = spindle.world_books;
     if (!books || typeof books.getActivated !== 'function') return '';
@@ -5618,7 +5716,7 @@ async function gatherLore(chatId: string, userId?: string): Promise<string> {
     }
     // Trimmed to the budget rather than to a character count, whole entries at
     // a time.
-    return (await fitToBudget(out, maxLoreTokens, userId)).join('\n\n');
+    return (await fitToBudget(out, budget, userId)).join('\n\n');
   } catch (_) {
     // No permission, or a host without lorebooks. Refine without it.
     return '';
@@ -9958,6 +10056,15 @@ function applyRules(s: any): void {
           text: b.text == null ? '' : String(b.text),
         }))
     : [];
+  const draftNum = (v: any, fallback: number, limit: number) =>
+    v == null || !Number.isFinite(Number(v)) ? fallback : Math.max(0, Math.min(limit, Math.round(Number(v))));
+  draftOptions = {
+    persona: s.draftPersona !== false, history: s.draftHistory !== false,
+    card: s.draftCard === true, lore: s.draftLore === true, memory: s.draftMemory === true,
+    messages: draftNum(s.draftHistoryMessages, 8, 40),
+    historyTokens: draftNum(s.draftMaxHistoryTokens, 4500, 200000),
+    loreTokens: draftNum(s.draftMaxLoreTokens, 2500, 200000)
+  };
   contextMessages = Number(s.contextMessages);
   contextMessages = Number.isFinite(contextMessages) ? contextMessages : 4;
   // Absent on a panel older than this setting, where the labels were always
@@ -10759,8 +10866,10 @@ async function onPanel(payload: any, userId?: string): Promise<void> {
       // one. Marked before the abort, or the sweep would move to the next
       // message on the way past.
       stopAll.add(String(userId == null ? '' : userId));
+      const draft = draftRuns.get(keyOf(userId));
+      if (draft) draft.cancelled = true;
       const n = stopRuns(userId);
-      replyTo(userId, { type: 'refine_stopped', requestId: payload.requestId, stopped: n });
+      replyTo(userId, { type: 'refine_stopped', requestId: payload.requestId, stopped: n || (draft ? 1 : 0) });
       return;
     }
 
@@ -11176,13 +11285,20 @@ async function onPanel(payload: any, userId?: string): Promise<void> {
         const stand = 'The message being refined would go here.';
         let text = stand;
         let scene: Scene = NO_SCENE;
+        const draft = payload.draft === true;
         let real = false;
-        let isUser = false;
+        let isUser = draft;
         // The message previewed, for the thinking that goes with it.
         let previewMsg: any = null;
         // Why {{overused}} came out empty, when it did.
         let wornWhy = '';
-        if (payload.chatId) {
+        if (draft) {
+          if (!payload.chatId) throw new Error('채팅방을 열어 주세요.');
+          text = String(payload.text || '').trim();
+          if (!text) throw new Error('입력창에 초안을 작성해 주세요.');
+          scene = await gatherDraftScene(String(payload.chatId), userId);
+          real = true;
+        } else if (payload.chatId) {
           let msgs: any[] = [];
           try {
             msgs = await spindle.chat.getMessages(payload.chatId);
@@ -11232,7 +11348,7 @@ async function onPanel(payload: any, userId?: string): Promise<void> {
         // macro that puts words in the prompt was the one the preview never
         // showed.
         const split = splitThinking(text);
-        const armed = shield(split.body);
+        const armed = draft ? { text, parts: [] } : shield(split.body);
         if (armed.parts.length) scene = { ...scene, shieldNote: protectNote == null ? SHIELD_NOTE : protectNote };
         // The instruction in the panel's box, as the next refine by hand
         // would send it.
@@ -11249,7 +11365,7 @@ async function onPanel(payload: any, userId?: string): Promise<void> {
         // the one on the Prompt tab. The first pass is built here as it would
         // go out. The ones after it are handed the rewrite the one before wrote,
         // which does not exist until a refine runs, so they are named instead.
-        const chain = chainFor(isUser);
+        const chain = draft ? null : chainFor(isUser);
         const allBlocks: Block[] = [];
         if (chain) for (const one of chain) for (const b of one.blocks) allBlocks.push(b);
         const messages = await buildPrompt(armed.text, isUser, scene, userId, blockParts, chain ? chain[0].blocks : undefined);
@@ -11274,11 +11390,21 @@ async function onPanel(payload: any, userId?: string): Promise<void> {
         // layout, and a cost worked out from a rule block would be wrong with
         // nothing on screen to say so.
         const passage = await countSaying(armed.text, userId);
+        let draftConnection = connectionId;
+        let draftParams = cleanSamplers(null);
+        if (draft && !draftConnection && scene.chatId) {
+          const bound = await chatConnection(scene.chatId, userId);
+          draftConnection = seenConnection.get(scene.chatId) || bound.id;
+          if (draftConnection && draftConnection === bound.id && bound.model && !(draftParams && (draftParams as any).model))
+            draftParams = Object.assign({}, draftParams || {}, { model: bound.model });
+        }
         replyTo(userId, {
           type: 'prompt_preview',
           requestId: payload.requestId,
           ok: true,
           real: real,
+          draft: draft,
+          draftSources: scene.draft?.status,
           which: whichPrompt,
           messages: messages,
           tokens: {
@@ -11287,9 +11413,9 @@ async function onPanel(payload: any, userId?: string): Promise<void> {
             passage: passage.n,
             parts: blockParts.map((b, i) => ({ name: b.name, tokens: tokens.per[i] || 0 })),
           },
-          parameters: cleanSamplers(chain ? chain[0].model : null),
+          parameters: draft ? draftParams : cleanSamplers(chain ? chain[0].model : null),
           wrapOutput: wrapOutput,
-          connectionId: (chain && chain[0].model ? chain[0].model.connectionId : connectionId) || '',
+          connectionId: (draft ? draftConnection : chain && chain[0].model ? chain[0].model.connectionId : connectionId) || '',
           reasoning: reasoningFor(chain ? chain[0].model : null),
           // The model setup the first pass runs on, and its prices, so the
           // panel prices this request at what that model charges.
@@ -11465,36 +11591,48 @@ async function onPanel(payload: any, userId?: string): Promise<void> {
         replyTo(userId, { type: 'try_result', requestId: payload.requestId, ok: false, why: 'there is no text to refine' });
         return;
       }
-      // A draft belongs to no saved message, so there is no card and no history
-      // to send with it. The prompt for your own writing is the one that
-      // applies: a draft is your hand, not the story's voice.
-      //
-      // One ask, and no retry loop around it, but the run still has to be
-      // opened or nothing counts what this one costs.
-      startUsed(userId);
-      // The reader's instruction for this refine, the same as for a message.
-      const asked = instructionFrom(payload.instruction);
-      if (asked && !promptWants(INSTRUCTION_MACRO, true)) {
-        replyTo(userId, { type: 'try_result', requestId: payload.requestId, ok: false, why: whyNoInstructionBlock(true) });
+      // Old panels omitted chatId; preserve their no-context behavior.
+      // New panels supply the current chat and never write a saved message.
+      const key = keyOf(userId);
+      if (draftRuns.has(key)) {
+        replyTo(userId, { type: 'try_result', requestId: payload.requestId, ok: false, why: '이미 초안을 리파인하고 있습니다.' });
         return;
       }
-      if (asked) tell(userId, { type: 'instruction_sent', chars: asked.length });
-      const answer = await askModel(text, true, asked ? { ...NO_SCENE, instruction: asked } : NO_SCENE, userId);
-      if (answer.error) {
-        replyTo(userId, { type: 'try_result', requestId: payload.requestId, ok: false, why: answer.error });
-        return;
+      const run = { cancelled: false };
+      draftRuns.set(key, run);
+      try {
+        const asked = instructionFrom(payload.instruction);
+        if (asked && instructionRole === 'block' && !promptWants(INSTRUCTION_MACRO, true)) {
+          replyTo(userId, { type: 'try_result', requestId: payload.requestId, ok: false, why: whyNoInstructionBlock(true) });
+          return;
+        }
+        if (payload.chatId && (!masterOn || chatsOff.has(String(payload.chatId)))) {
+          replyTo(userId, { type: 'try_result', requestId: payload.requestId, ok: false, why: '이 채팅방에서 Auto Refine이 꺼져 있습니다.' });
+          return;
+        }
+        const scene = payload.chatId ? await gatherDraftScene(String(payload.chatId), userId) : NO_SCENE;
+        if (run.cancelled) throw new Error('초안 리파인을 중지했습니다.');
+        startUsed(userId);
+        if (asked) tell(userId, { type: 'instruction_sent', chars: asked.length });
+        const answer = await askModel(text, true, { ...scene, instruction: asked }, userId);
+        if (run.cancelled) throw new Error('초안 리파인을 중지했습니다.');
+        if (answer.error) {
+          replyTo(userId, { type: 'try_result', requestId: payload.requestId, ok: false, why: answer.error });
+          return;
+        }
+        const verdict = judge(answer.content, text);
+        tellEdits(userId, verdict);
+        replyTo(userId, {
+          type: 'try_result', requestId: payload.requestId, ok: verdict.ok,
+          why: verdict.why, same: !!verdict.same, notes: verdict.notes || '',
+          after: verdict.ok ? verdict.text : String(answer.content || ''),
+          chatId: payload.chatId || null, draftSources: scene.draft?.status
+        });
+      } catch (e: any) {
+        replyTo(userId, { type: 'try_result', requestId: payload.requestId, ok: false, why: e?.message || String(e) });
+      } finally {
+        if (draftRuns.get(key) === run) draftRuns.delete(key);
       }
-      const verdict = judge(answer.content, text);
-      tellEdits(userId, verdict);
-      replyTo(userId, {
-        type: 'try_result',
-        requestId: payload.requestId,
-        ok: verdict.ok,
-        why: verdict.why,
-        same: !!verdict.same,
-        notes: verdict.notes || '',
-        after: verdict.ok ? verdict.text : String(answer.content || ''),
-      });
       return;
     }
 

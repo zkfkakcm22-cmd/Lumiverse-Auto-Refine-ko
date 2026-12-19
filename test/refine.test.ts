@@ -11861,3 +11861,83 @@ describe("the panel hears before a message is written", () => {
     expect(keyed(shorter).endsWith(told.mark) && !keyed(rewrite).endsWith(told.mark)).toBe(true);
   });
 });
+
+describe("input draft context (Korean fork)", () => {
+  const draftPrompt = [
+    { id: "task", on: true, role: "system", text: "Rewrite my draft." },
+    { id: "persona", on: true, role: "system", text: "<pc>{{user}}: {{persona}}</pc>" },
+    { id: "card", on: true, role: "system", text: "<card>{{description}}</card>" },
+    { id: "history", on: true, role: "user", text: "<history>{{history}}</history>" },
+    { id: "turn", on: true, role: "user", text: "{{message}}" }
+  ];
+  const reading = (h: any, idx = 0) => h.asked[idx].messages.map((m: any) => m.content).join("\n");
+  const draft = { type: "try_refine", requestId: "d", chatId: "c1", text: "i wait by teh gate" };
+  test("uses current persona and most recent saved turns including the last AI response", async () => {
+    const h = await armed(["I wait by the gate."], { userBlocks: draftPrompt, draftHistoryMessages: 2 });
+    await h.front(draft);
+    const story = reading(h);
+    expect(story).toContain("Tam: A traveler who arrived at night.");
+    expect(story).toContain("Tam: i walk through it");
+    expect(story).toContain("Wren: She stepped through");
+    expect(story).not.toContain("The gate stands open");
+    expect(story).not.toContain(CARD.description);
+    expect(h.writes.length).toBe(0);
+    expect(h.forbidden.length).toBe(0);
+  });
+  test("on toggles make context available even if preset has no macros; explicit macros do not duplicate", async () => {
+    const h = await armed(["I wait by the gate."], { userBlocks: draftPrompt, draftCard: true, draftLore: true, draftMemory: true });
+    await h.front(draft);
+    const story = reading(h);
+    expect(story.split(CARD.description).length).toBe(2);
+    expect(story.split("A traveler who arrived at night.").length).toBe(2);
+    expect(story).toContain(CARD.personality);
+    expect(story).toContain("The ferry runs at dusk");
+    expect(story).toContain("Wren lost a brother");
+    expect(story).not.toContain(CARD.mes_example);
+    expect(h.memoryAsked[0].chatId).toBe("c1");
+  });
+  test("off toggles stay off despite explicit macros", async () => {
+    const h = await armed(["I wait by the gate."], { userBlocks: draftPrompt, draftPersona: false, draftHistory: false, draftCard: false, draftLore: false, draftMemory: false });
+    await h.front(draft);
+    const story = reading(h);
+    expect(story).not.toContain("A traveler");
+    expect(story).not.toContain("She stepped through");
+    expect(story).not.toContain(CARD.description);
+    expect(h.memoryAsked.length).toBe(0);
+  });
+  test("preview is the same single-pass prompt and never calls the generator", async () => {
+    const h = await armed(["I wait by the gate."], { userBlocks: draftPrompt, draftLore: true });
+    await h.front({ ...draft, type: "preview_prompt", draft: true, requestId: "p" });
+    const preview = h.sent.find((m: any) => m.type === "prompt_preview");
+    expect(preview.ok).toBe(true);
+    expect(preview.draft).toBe(true);
+    expect(h.asked.length).toBe(0);
+    await h.front(draft);
+    expect(h.asked[0].messages).toEqual(preview.messages);
+    expect(h.writes.length).toBe(0);
+  });
+  test("hidden history and zero token limits never enter the request", async () => {
+    const msgs = chat();
+    msgs.push({ id: "hidden", role: "assistant", content: "private hidden turn", extra: { hidden: true } } as any);
+    const h = await armed(["I wait by the gate."], { userBlocks: draftPrompt, draftLore: true, draftMaxLoreTokens: 0 }, msgs);
+    await h.front(draft);
+    expect(reading(h)).not.toContain("private hidden turn");
+    expect(reading(h)).not.toContain("The ferry runs at dusk");
+    expect(reading(h)).toContain("She stepped through");
+  });
+  test("wrong or inaccessible chat never falls back to the server's last chat", async () => {
+    const h = await armed(["I wait by the gate."], { userBlocks: draftPrompt });
+    await h.front({ ...draft, chatId: "different" });
+    expect(h.asked.length).toBe(0);
+    expect(h.sent.find((m: any) => m.type === "try_result").ok).toBe(false);
+  });
+  test("cancelled draft never returns an applicable replacement", async () => {
+    const h = await armed(["I wait by the gate."], { userBlocks: draftPrompt }, chat(), { delays: [150] });
+    const running = h.front(draft);
+    await wait(40);
+    await h.front({ type: "cancel_refine", requestId: "stop" });
+    await running;
+    expect(h.sent.find((m: any) => m.type === "try_result").ok).toBe(false);
+    expect(h.writes.length).toBe(0);
+  });
+});

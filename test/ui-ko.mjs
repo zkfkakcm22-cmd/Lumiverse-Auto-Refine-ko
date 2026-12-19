@@ -798,6 +798,52 @@ const errors = await inTab(browser,{viewport:{width:360,height:780},touch:true,s
   ok("기존 설정 키와 값 보존",cfg.judgeMode==="two"&&cfg.thinkingMode==="on",JSON.stringify({judgeMode:cfg.judgeMode,thinkingMode:cfg.thinkingMode}));
 });
 ok("상세 설정 UI 콘솔 에러 없음",!errors.length,errors.join("\n"));
+// Draft-only mode must use the present chat and never silently target a saved message.
+const draftErrors = await inTab(browser, {
+  viewport: { width: 360, height: 780 }, touch: true,
+  saved: { ...STOCK_DEFAULTS, widgetOn: true, inputRefine: true, widgetAction: "draft", refineSide: "mine" }
+}, async (page) => {
+  await page.evaluate(() => {
+    for (const f of window.__handlers.CHAT_CHANGED || []) f({ chatId: "c1" });
+    window.__box = window.__makeComposer("original draft");
+  });
+  await settle(page);
+  const tap = async () => page.evaluate(() => document.querySelector("#float .arf-float").click());
+  const latest = async () => page.evaluate(() => window.__sent.filter(m => m.type === "try_refine").at(-1));
+  await tap();
+  let request = await latest();
+  ok("플로팅 버튼이 현재 채팅방의 초안을 전달", request?.chatId === "c1" && request?.text === "original draft", JSON.stringify(request));
+  await page.evaluate(id => window.__fromBackend({ type: "try_result", requestId: id, ok: true, after: "refined draft" }), request.requestId);
+  ok("리파인 결과가 현재 초안에 반영됨", await page.evaluate(() => window.__box.value === "refined draft"));
+  // Close the normal before/after result sheet as a user would before entering
+  // another draft or opening settings; its shade intentionally blocks clicks.
+  await page.locator("[data-arf-pop] .arf-x").click();
+  await page.locator("[data-arf-shade]").waitFor({ state: "hidden" });
+  await page.evaluate(() => { window.__box.value = "next draft"; });
+  await tap(); request = await latest();
+  await page.evaluate(id => {
+    window.__box.value = "newer typing";
+    window.__fromBackend({ type: "try_result", requestId: id, ok: true, after: "old result" });
+  }, request.requestId);
+  ok("요청 중 수정한 초안 보호", await page.evaluate(() => window.__box.value === "newer typing"));
+  await tap(); request = await latest();
+  await page.evaluate(id => {
+    for (const f of window.__handlers.CHAT_CHANGED || []) f({ chatId: "c2" });
+    window.__box.value = "other chat draft";
+    window.__fromBackend({ type: "try_result", requestId: id, ok: true, after: "wrong chat output" });
+  }, request.requestId);
+  ok("채팅방 전환 후 결과 폐기", await page.evaluate(() => window.__box.value === "other chat draft"));
+  await page.evaluate(() => { window.__box.value = ""; window.__sent.length = 0; });
+  await tap();
+  ok("입력창이 비어 있으면 저장 메시지를 수정하지 않음", await page.evaluate(() => !window.__sent.some(m => m.type === "try_refine" || m.type === "refine_now")));
+  await goTab(page, "컨텍스트");
+  ok("초안 컨텍스트 토글 표시", await onScreen(page, "draftPersona") && await onScreen(page, "draftHistory"));
+  await page.evaluate(() => { window.__box.value = "preview draft"; });
+  await page.locator('[data-arf-preview="draft"]').click();
+  const preview = await page.evaluate(() => window.__sent.filter(m => m.type === "preview_prompt").at(-1));
+  ok("초안 미리보기 요청 대상 확인", preview?.draft === true && preview?.chatId === "c2" && preview?.text === "preview draft", JSON.stringify(preview));
+});
+ok("초안 전용 기능 콘솔 에러 없음", !draftErrors.length, draftErrors.join("\n"));
 await browser.close();
 console.log("한국어 UI 검사: "+ran+"개, 실패 "+failures+"개");
 process.exit(failures?1:0);

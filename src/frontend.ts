@@ -1309,7 +1309,7 @@ interface Ctx {
   onBackendMessage?: (fn: (msg: any) => void) => () => void;
 }
 
-const VERSION = "1.72.1";
+const VERSION = "1.73.0";
 // The page event Auto Retry raises when it adds a reroll itself. Both
 // extensions spell it the same way.
 const REROLL_EVENT = "auto-retry:reroll-added";
@@ -1392,6 +1392,8 @@ const PARTS: Array<{ id: string; label: string; what: string; keys: string[] }> 
     what: "How much of the chat goes in, and what it is read for.",
     keys: [
       "contextMessages",
+      "draftPersona", "draftHistory", "draftCard", "draftLore", "draftMemory",
+      "draftHistoryMessages", "draftMaxHistoryTokens", "draftMaxLoreTokens",
       "nameSpeakers",
       "maxHistoryTokens",
       "historyCut",
@@ -1478,7 +1480,7 @@ const PARTS: Array<{ id: string; label: string; what: string; keys: string[] }> 
     id: "reach",
     label: "Buttons and the widget",
     what: "The floating button, the buttons in the chat, and the input bar row.",
-    keys: ["widgetOn", "widgetSize", "inputRefine", "refineSide", "barButton", "messageButton", "freeSelect", "eyeStill", "reduceMotion", "panelPattern", "boxSolid", "cutColor", "addColor"],
+    keys: ["widgetOn", "widgetSize", "widgetAction", "inputRefine", "refineSide", "barButton", "messageButton", "freeSelect", "eyeStill", "reduceMotion", "panelPattern", "boxSolid", "cutColor", "addColor"],
   },
   {
     id: "inputbox",
@@ -2322,6 +2324,15 @@ const CONFIG = {
   // what just happened flattens a scene into general prose, which is the
   // failure people blame on the model.
   contextMessages: 4,
+  draftPersona: true,
+  draftHistory: true,
+  draftCard: false,
+  draftLore: false,
+  draftMemory: false,
+  draftHistoryMessages: 8,
+  draftMaxHistoryTokens: 4500,
+  draftMaxLoreTokens: 2500,
+  widgetAction: "default",
   // Whether each line of the chat history is labeled with who said it. On, because
   // the chat history goes out as one flat string and the labels are the only thing
   // telling two voices apart in it. Off for a chat whose messages already carry
@@ -4082,7 +4093,30 @@ const GUARD_FIELDS: Field[] = [
 
 // What the floating button offers once it is switched on. Kept out of the main
 // list so they appear under it rather than beside it.
+const DRAFT_FIELDS: Field[] = [
+  { key: "draftPersona", label: "현재 페르소나", type: "bool", hint: "요청 시점의 채팅방에서 PC 이름과 설명을 가져옵니다. {{user}}, {{persona}}가 있으면 그 위치에 삽입하며, 없으면 자동 참조 블록에 추가합니다." },
+  { key: "draftHistory", label: "최근 대화 기록", type: "bool", hint: "숨겨진 메시지를 제외하고 현재 채팅의 최신 저장 메시지를 가져옵니다. 초안 자체는 별도로 전달합니다." },
+  { key: "draftHistoryMessages", label: "최근 대화 메시지 수", type: "num", int: true, min: 0, max: 40, needs: { key: "draftHistory" }, under: true, hint: "초안에 전달할 가장 최근 유저·AI 메시지 수입니다." },
+  { key: "draftMaxHistoryTokens", label: "최근 대화 최대 토큰", type: "num", int: true, min: 0, max: 200000, needs: { key: "draftHistory" }, under: true, hint: "저장된 메시지는 통째로 포함하거나 제외합니다. 0이면 전송하지 않습니다." },
+  { key: "draftCard", label: "캐릭터 카드", type: "bool", hint: "캐릭터 이름, 설명, 성격, 시나리오를 가져옵니다. 시작 메시지와 예시 대화는 전송하지 않습니다." },
+  { key: "draftLore", label: "활성화된 월드북", type: "bool", hint: "호스트가 현재 채팅에 활성화했다고 알려 준 항목만 가져옵니다. 초안 키워드로 다시 활성화하지 않습니다." },
+  { key: "draftMaxLoreTokens", label: "월드북 최대 토큰", type: "num", int: true, min: 0, max: 200000, needs: { key: "draftLore" }, under: true, hint: "월드북 항목 단위로 토큰 제한을 적용합니다. 0이면 전송하지 않습니다." },
+  { key: "draftMemory", label: "채팅 장기기억", type: "bool", hint: "Lumiverse가 getMemories로 제공하는 기억을 가져옵니다. 다른 확장이 별도로 저장한 기억은 자동으로 읽지 않습니다." }
+];
+
 const WIDGET_FIELDS: Field[] = [
+  {
+    key: "widgetAction", label: "플로팅 버튼 기본 동작", type: "pick",
+    needs: { key: "widgetOn" }, under: true,
+    hint: "짧게 누를 때 실행합니다. 길게 누르는 메뉴는 그대로 유지됩니다. 초안 전용 모드는 입력이 비어 있어도 저장된 메시지를 수정하지 않습니다.",
+    options: [
+      { value: "default", label: "기존 기본 동작" },
+      { value: "draft", label: "입력창 초안 리파인" },
+      { value: "mine", label: "마지막 내 메시지 리파인" },
+      { value: "reply", label: "마지막 AI 메시지 리파인" },
+      { value: "auto", label: "초안 우선 (비어 있으면 기존 동작)" }
+    ]
+  },
   {
     key: "widgetSize",
     int: true,
@@ -4712,7 +4746,7 @@ const LIMIT_FIELDS: Field[] = [
     hint: "Off by default. A short Lumiverse notification each time a refine or Cut filler finishes, saying which one. The before and after card can cover it, depending on Lumiverse's Toast position.",
   },
 ];
-for (const f of [...SHIELD_FIELDS, ...GUARD_FIELDS, ...WIDGET_FIELDS, ...JUDGE_FIELDS, ...COST_FIELDS, ...LIMIT_FIELDS])
+for (const f of [...SHIELD_FIELDS, ...GUARD_FIELDS, ...WIDGET_FIELDS, ...DRAFT_FIELDS, ...JUDGE_FIELDS, ...COST_FIELDS, ...LIMIT_FIELDS])
   FIELD_BY_KEY[f.key] = f;
 
 // ---- color, and staying readable on a theme nobody here has seen ----
@@ -6420,6 +6454,7 @@ export function setup(ctx: Ctx, overrides?: any) {
   });
 
   let lastChatId: any = null;
+  let draftEpoch = 0;
   let lastMessageId: any = null;
   // Whether something that could actually look has said no chat is open. Not
   // knowing and knowing there is nothing are different states: one is the home
@@ -6580,6 +6615,8 @@ export function setup(ctx: Ctx, overrides?: any) {
   // The watch is left running: it is now the thing that notices you walking
   // back in.
   function leftTheChat() {
+    draftEpoch++;
+    previewWaiting = null; previewBusy = false;
     // The card on the page is about a message in the chat being left, so it
     // goes with it rather than sitting over the home screen offering to put
     // back something you can no longer see.
@@ -6727,6 +6764,8 @@ export function setup(ctx: Ctx, overrides?: any) {
     learnSlot(id);
     if (messageId != null) lastMessageId = messageId;
     if (changed) {
+      draftEpoch++;
+      previewWaiting = null; previewBusy = false;
       lastMessageId = messageId != null ? messageId : null;
       character = null;
       preview = null;
@@ -6769,7 +6808,7 @@ export function setup(ctx: Ctx, overrides?: any) {
   // Offered only while the box still holds what the refine wrote. Once you have
   // typed over it, putting it back would throw away newer writing than the
   // refine it is undoing, which is the one thing a way back must not do.
-  let lastDraft: { before: string; after: string; at: number; node: any } | null = null;
+  let lastDraft: { before: string; after: string; at: number; node: any; chatId?: any; epoch?: number } | null = null;
 
   // Typing in the box is the one thing that takes the way back away, and
   // nothing else would redraw the button to say so: the clock that repaints it
@@ -6807,8 +6846,11 @@ export function setup(ctx: Ctx, overrides?: any) {
 
   function draftBack(): { before: string; after: string; at: number; node: any } | null {
     if (!lastDraft) return null;
-    const box = lastDraft.node || composer();
-    if (!box) return null;
+    const box = lastDraft.node;
+    if (!box || box !== composer() || box.isConnected === false ||
+        (lastDraft.epoch != null && (lastDraft.epoch !== draftEpoch || !draftChatMatches(lastDraft.chatId)))) {
+      lastDraft = null; unwatchDraft(); return null;
+    }
     if (String(box.value == null ? "" : box.value) !== lastDraft.after) {
       lastDraft = null;
       unwatchDraft();
@@ -10254,7 +10296,7 @@ export function setup(ctx: Ctx, overrides?: any) {
   // so the two cannot end up showing different things.
   function tabCards(id: string): HTMLElement[] {
     if (id === "prompt") return [buildBlocksCard(), buildMacroCard(), buildPresetCard()];
-    if (id === "context") return [buildContextCard(), buildPreviewCard()];
+    if (id === "context") return [buildDraftContextCard(), buildContextCard(), buildPreviewCard()];
     if (id === "model") return [buildConnectionCard(), buildSamplerCard(), buildSetupCard(), buildJudgeCard()];
     if (id === "limits")
       return [buildProtectCard(), buildReadCard(), buildGuardCard(), buildSafetyCard(), buildSwapCard(), buildFillerCard(), buildNamesCard()];
@@ -14112,6 +14154,13 @@ export function setup(ctx: Ctx, overrides?: any) {
     return wrap;
   }
 
+  function buildDraftContextCard(): HTMLElement {
+    const wrap = card("초안 리파인 컨텍스트", "입력창 초안에만 적용됩니다. 켠 정보는 매크로 위치에 삽입하거나, 매크로가 없으면 자동 참조 블록으로 전달합니다. 기존 저장 메시지 설정은 유지됩니다.");
+    for (const f of DRAFT_FIELDS) wrap.appendChild(fieldRow(f));
+    wrap.appendChild(note("화자 이름 표시·대화 제외 패턴·월드북 항목명은 아래 기존 컨텍스트 설정을 함께 사용합니다. 정보가 실제로 전달되는지는 초안 요청 미리보기에서 확인하세요."));
+    return wrap;
+  }
+
   function buildContextCard(): HTMLElement {
     const wrap = card(
       "How much it is told",
@@ -14206,14 +14255,20 @@ export function setup(ctx: Ctx, overrides?: any) {
   function buildPreviewCard(): HTMLElement {
     const wrap = card(
       "See what gets sent",
-      "Builds the request for the reply you are looking at and shows it, message by message, without calling a model. Nothing is sent and nothing is charged.",
+      "저장된 메시지 또는 입력창 초안의 실제 요청을 모델 호출 없이 확인합니다.",
     );
     const row = el("div", "arf-row");
     const go = button(preview ? "Build it again" : "Show me the request", false);
     go.setAttribute("data-arf-preview", "build");
     go.disabled = previewBusy;
     go.style.opacity = previewBusy ? "0.5" : "1";
-    go.addEventListener("click", () => {
+    const build = (draft: boolean) => {
+      if (draft && (lastChatId == null || !draftChatMatches(lastChatId))) {
+        toast("현재 채팅방을 확인할 수 없습니다.", true, "warning");
+        return;
+      }
+      const text = draft ? String(composer()?.value || "").trim() : "";
+      if (draft && !text) { toast("입력창에 초안을 작성해 주세요.", true, "warning"); return; }
       previewBusy = true;
       preview = null;
       const id = newId();
@@ -14222,7 +14277,7 @@ export function setup(ctx: Ctx, overrides?: any) {
         type: "preview_prompt",
         requestId: id,
         chatId: lastChatId,
-        messageId: lastMessageId,
+        messageId: lastMessageId, draft, text,
         // What the next refine by hand would send with it.
         instruction: instruction.trim(),
       });
@@ -14237,8 +14292,14 @@ export function setup(ctx: Ctx, overrides?: any) {
         },
       );
       paint();
-    });
+    };
+    go.addEventListener("click", () => build(false));
     row.appendChild(go);
+    const draftGo = button("초안 요청 미리보기", false);
+    draftGo.setAttribute("data-arf-preview", "draft");
+    draftGo.disabled = previewBusy;
+    draftGo.addEventListener("click", () => build(true));
+    row.appendChild(draftGo);
     if (preview && preview.ok) {
       // Two ways to look at the same thing. Rendered is the readable one, block
       // by block. Raw is the JSON that goes over the wire, which is what you
@@ -14292,7 +14353,13 @@ export function setup(ctx: Ctx, overrides?: any) {
     const which = String(preview.which || "");
     // Not with several passes on: then neither list on the Prompt tab is sent,
     // and the line about passes below says what is.
-    if (which && !(Array.isArray(preview.passes) && preview.passes.length)) {
+    if (preview.draft) {
+      wrap.appendChild(note("입력창 초안 · 내 메시지용 프롬프트 · 단일 리파인"));
+      const names: Record<string, string> = { persona: "페르소나", history: "최근 대화", card: "캐릭터 카드", lore: "월드북", memory: "장기기억" };
+      for (const [key, status] of Object.entries(preview.draftSources || {})) {
+        wrap.appendChild(note((names[key] || key) + ": " + String(status)));
+      }
+    } else if (which && !(Array.isArray(preview.passes) && preview.passes.length)) {
       const line = note(
         which === "yours"
           ? "Built from your prompt for your own writing, because the message being previewed is yours. A preset loaded into the reply prompt will not show here."
@@ -17506,7 +17573,7 @@ export function setup(ctx: Ctx, overrides?: any) {
         key: "widgetOn",
         label: "A floating button",
         type: "bool",
-        hint: "A round button over the chat. Tap it to refine the latest reply. Hold it, or right-click it, for the menu.",
+        hint: "채팅 위 플로팅 버튼입니다. 짧게 누르는 동작은 아래에서 선택하고, 길게 누르거나 우클릭하면 메뉴가 열립니다.",
       }),
     );
     wrap.appendChild(
@@ -20116,11 +20183,25 @@ export function setup(ctx: Ctx, overrides?: any) {
 
   let inputWaiting: string | null = null;
   let inputNode: any = null;
+  let inputChatId: any = null;
+  let inputEpoch = 0;
+  let inputRaw = "";
+  let inputCancelled = false;
+  function draftChatMatches(id: any): boolean {
+    if (id == null || String(lastChatId) !== String(id) || outsideAnyChat()) return false;
+    const route = idInUrl();
+    if (route != null && String(route) !== String(id)) return false;
+    if (urlNamesChats && !addressHas(id)) return false;
+    return true;
+  }
   // The draft as it stood before the refine, so the card can put it back. It is
   // held here and nowhere else: a draft is not a saved message, so the backend
   // has no copy of it and there is nothing to ask for.
   let inputBefore = "";
   function refineInput() {
+    const why = whyNotDraft();
+    if (why) { toast(why, true, "warning"); return; }
+    if (!draftChatMatches(lastChatId)) { toast("현재 채팅방을 확인할 수 없습니다.", true, "warning"); return; }
     const node = composer();
     if (!node) {
       toast("Could not find the input box on this page.", true, "warning");
@@ -20147,14 +20228,18 @@ export function setup(ctx: Ctx, overrides?: any) {
     }
     if (inputWaiting) return;
     inputNode = node;
-    inputBefore = text;
+    inputChatId = lastChatId;
+    inputEpoch = draftEpoch;
+    inputRaw = String(node.value || "");
+    inputCancelled = false;
+    inputBefore = inputRaw;
     const id = newId();
     inputWaiting = id;
     log("refine", "refining what you are typing");
     // Nothing is saved to the chat: the answer comes back and this puts it in
     // the box. The prompt used is the one for your own writing, since that is
     // what a draft is.
-    send({ type: "try_refine", requestId: id, text: text, instruction: instructionFor(id) });
+    send({ type: "try_refine", requestId: id, chatId: inputChatId, text: text, instruction: instructionFor(id) });
     // Running, from this moment, rather than from whenever the backend's first
     // progress message happens to land. Everything that shows a refine in
     // flight reads this: the status line, the clock, and the widget, which is
@@ -20470,6 +20555,13 @@ export function setup(ctx: Ctx, overrides?: any) {
 
   // What one tap does: put the last refine back when there is one and you asked
   // for that, otherwise refine.
+  function widgetTarget(): "draft" | "mine" | "reply" {
+    const mode = String(cfg.widgetAction || "default");
+    if (mode === "draft" || (mode === "auto" && !!String(composer()?.value || "").trim())) return "draft";
+    if (mode === "mine" || mode === "reply") return mode;
+    return refinesReplies() ? "reply" : "mine";
+  }
+
   function widgetTap() {
     // A refine is running, so the tap stops it. The button is showing a
     // spinner, and tapping the spinner to call it off is the thing anybody
@@ -20488,8 +20580,10 @@ export function setup(ctx: Ctx, overrides?: any) {
       toast("A refine is waiting for you in the Auto Refine tab.", true);
       return;
     }
-    if (refinesReplies()) refineNow();
-    else refineMineNow();
+    const target = widgetTarget();
+    if (target === "draft") refineInput();
+    else if (target === "mine") refineMineNow();
+    else refineNow();
   }
 
   // What the floating button shows, which is the same three states the message
@@ -20509,7 +20603,8 @@ export function setup(ctx: Ctx, overrides?: any) {
       // there is no chat to refine, and the button was still drawn ready for
       // one: the tap explained itself in a toast, but only after you had
       // pressed a button that looked willing.
-      const stuck = working ? "" : whyNot(!refinesReplies());
+      const target = widgetTarget();
+      const stuck = working ? "" : target === "draft" ? whyNotDraft() : whyNot(target === "mine");
       // The icons are written at a fixed 20px, which is most of a 28px button
       // and lost inside a 96px one. Just over half the button leaves the ring
       // around it looking even at either end of the range.
@@ -20601,9 +20696,11 @@ export function setup(ctx: Ctx, overrides?: any) {
         ? "Refining. Tap to stop it."
         : stuck
           ? stuck + " Hold for more."
-          : refinesReplies()
-            ? "Refine the latest reply. Hold for more."
-            : "Refine my latest message. Hold for more.");
+          : target === "draft"
+            ? "입력창 초안 리파인 · 길게 눌러 메뉴 열기"
+            : target === "reply"
+              ? "Refine the latest reply. Hold for more."
+              : "Refine my latest message. Hold for more.");
       el2.setAttribute("aria-label", koUi(el2.title));
     } catch (_) {}
   }
@@ -20670,7 +20767,8 @@ export function setup(ctx: Ctx, overrides?: any) {
       if (refinesReplies()) doing.push({ key: "all", label: "Refine every reply in this chat" });
       // With only your messages refined, a tap on the button already refines
       // your latest message, so the menu does not offer it twice.
-      if (refinesMine() && refinesReplies()) doing.push({ key: "mine", label: "Refine my latest message" });
+      if (refinesMine() && widgetTarget() !== "mine") doing.push({ key: "mine", label: "Refine my latest message" });
+      if (refinesReplies() && widgetTarget() !== "reply") doing.push({ key: "reply", label: "Refine the latest reply" });
       if (refinesMine()) doing.push({ key: "allmine", label: "Refine all my messages in this chat" });
       if (cutsOn() && refinesReplies()) doing.push({ key: "cuts", label: "Swaps, filler and names on the latest reply" });
       if (cutsOn(true) && refinesMine()) doing.push({ key: "cutsmine", label: "Swaps and filler on my latest message" });
@@ -20695,7 +20793,7 @@ export function setup(ctx: Ctx, overrides?: any) {
     // box, and an entry that is always there and sometimes does nothing is one
     // people press once and stop trusting.
     // Your draft is one of your messages, so it follows What to refine.
-    if (cfg.inputRefine && refinesMine() && !outsideAnyChat())
+    if ((cfg.inputRefine || cfg.widgetAction === "draft" || cfg.widgetAction === "auto") && !outsideAnyChat() && !busy && widgetTarget() !== "draft")
       doing.push({ key: "draft", label: "Refine what I am typing" });
     groups.push(doing);
 
@@ -20745,6 +20843,7 @@ export function setup(ctx: Ctx, overrides?: any) {
     // too and says so when a refine is running or no chat is open.
     else if (picked === "all") askSweep();
     else if (picked === "mine") refineMineNow();
+    else if (picked === "reply") refineNow();
     else if (picked === "instruction") openInstructionRefine();
     else if (picked === "allmine") askSweep(true);
     else if (picked === "cuts") swapOne(null);
@@ -21557,6 +21656,7 @@ export function setup(ctx: Ctx, overrides?: any) {
     // differently from a finished one. The same blink for both would say the
     // refine finished when it did not.
     eyeStopped = true;
+    if (inputWaiting) inputCancelled = true;
     send({ type: "cancel_refine", requestId: newId() });
     log("refine", "asked it to stop");
   }
@@ -23180,6 +23280,7 @@ export function setup(ctx: Ctx, overrides?: any) {
             return;
           }
           if (msg.type === "try_result") {
+            if (inputWaiting !== msg.requestId) return;
             // The run is over. Nothing else clears this for a draft: the
             // endings that do belong to a refine of a saved reply, so without
             // this the widget would turn on and keep turning until the deadman
@@ -23193,8 +23294,17 @@ export function setup(ctx: Ctx, overrides?: any) {
                 if (msg.ok) instruction = "";
                 instructionAsk = "";
               }
-              const node = inputNode || composer();
+              const node = inputNode;
               inputNode = null;
+              const safe = !inputCancelled && inputEpoch === draftEpoch && draftChatMatches(inputChatId)
+                && node && node === composer() && node.isConnected !== false
+                && String(node.value || "") === inputRaw;
+              if (msg.ok && !safe) {
+                log("left", "채팅방 또는 초안 변경·중지로 결과를 적용하지 않았습니다.");
+                toast("채팅방이나 초안이 바뀌어 기존 입력을 보존했습니다.", true, "warning");
+                paint();
+                return;
+              }
               // The working, kept the same way a reply's is. The backend sends
               // it on this message as well as on the progress messages, and
               // without keeping it here a draft refine is the one kind whose
@@ -23222,7 +23332,7 @@ export function setup(ctx: Ctx, overrides?: any) {
                   before: inputBefore,
                   after: String(msg.after || ""),
                   at: Date.now(),
-                  node: node,
+                  node: node, chatId: inputChatId, epoch: inputEpoch,
                 };
                 watchDraft(node);
                 showDraftPop(inputBefore, String(msg.after || ""));
